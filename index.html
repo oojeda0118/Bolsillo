@@ -388,7 +388,7 @@ const ACC_ICONS = ['💵','🪙','🏦','💳','👛','📱','💶','🐷','💼
 const PALETTE = ['#1E5B4F','#C9822B','#3C6E9E','#A8475A','#6B8F3A','#7D5BA6','#2F8F8A','#B5653A','#5A6B7D','#9C8A2E','#486B54','#8A4F7D'];
 
 const WIDGETS = [
-  ['saldo', 'Saldo en dólares'], ['pendientes', 'Pagos pendientes'], ['rapido', 'Registro rápido'],
+  ['saldo', 'Saldo en dólares'], ['plan', 'Plan del mes'], ['pendientes', 'Pagos pendientes'], ['rapido', 'Registro rápido'],
   ['gastos', 'Gastos del mes'], ['presupuestos', 'Presupuestos activos'], ['objetivos', 'Objetivos de ahorro'], ['deudas', 'Deudas'], ['tendencia', 'Tendencia del saldo'],
   ['flujo', 'Ritmo del mes'], ['cuentas', 'Cuentas en dólares'], ['bolivares', 'Bolívares'],
   ['divisas', 'Venta de divisas'], ['ultimos', 'Últimos registros'],
@@ -439,7 +439,7 @@ function defaults() {
       { id: uid(), name: 'Banco', currency: 'VES', icon: '🏦', initial: 0, archived: false },
     ],
     categories: templateCats(),
-    tx: [], recurring: [], budgets: [], tags: [], tagsHidden: [], goals: [], debts: [],
+    tx: [], recurring: [], budgets: [], tags: [], tagsHidden: [], goals: [], debts: [], plan: { base: [], months: {} },
     settings: { lastBackup: null, widgets: defaultWidgets() },
   };
 }
@@ -455,6 +455,8 @@ function migrate(s) {
   s.tagsHidden = Array.isArray(s.tagsHidden) ? s.tagsHidden : [];
   s.goals = Array.isArray(s.goals) ? s.goals : [];
   s.debts = Array.isArray(s.debts) ? s.debts : [];
+  if (!s.plan || typeof s.plan !== 'object') s.plan = { base: [], months: {} };
+  s.plan.base = Array.isArray(s.plan.base) ? s.plan.base : []; s.plan.months = s.plan.months || {};
   s.categories.forEach((c, i) => { if (c.parentId === undefined) c.parentId = null; if (!c.parentId && !c.color) c.color = CAT_COLORS[i % CAT_COLORS.length]; });
   // Presupuestos antiguos (por categoría) pasan a presupuestos mensuales
   s.categories.forEach(c => {
@@ -463,6 +465,7 @@ function migrate(s) {
   });
   const known = WIDGETS.map(w => w[0]);
   const ws = Array.isArray(s.settings.widgets) ? s.settings.widgets.filter(w => known.includes(w.id)) : [];
+  if (!ws.some(w => w.id === 'plan')) { const i = ws.findIndex(w => w.id === 'saldo'); ws.splice(i >= 0 ? i + 1 : 0, 0, { id: 'plan', on: true }); }
   known.forEach(id => { if (!ws.some(w => w.id === id)) ws.push({ id, on: !WIDGET_OFF.includes(id) }); });
   s.settings.widgets = ws;
   s.version = 2;
@@ -506,7 +509,7 @@ async function save() {
 }
 
 let state = null;
-const ui = { tab: 'home', sub: null, month: today().slice(0, 7), filterAcc: 'all', q: '', repType: 'expense', spendMode: 'cat', spendAll: false, spendOpen: null, trendRange: '30', budTab: 'periodic', budMore: {}, debtTab: 'active', spendFilter: { acc: '', cat: '', tag: '' } };
+const ui = { tab: 'home', sub: null, month: today().slice(0, 7), filterAcc: 'all', q: '', repType: 'expense', spendMode: 'cat', spendAll: false, spendOpen: null, trendRange: '30', budTab: 'periodic', budMore: {}, debtTab: 'active', planMonth: today().slice(0, 7), spendFilter: { acc: '', cat: '', tag: '' } };
 let draft = null, sheetRender = null;
 
 const acc = id => state.accounts.find(a => a.id === id);
@@ -586,6 +589,7 @@ function txRow(t) {
   if (t.tags?.length) sub.push(t.tags.map(g => '#' + g).join(' '));
   if (t.debtId) { const dd = state.debts.find(x => x.id === t.debtId); if (dd) sub.push('Deuda: ' + dd.name); }
   if (t.goalId) { const gg = state.goals.find(x => x.id === t.goalId); if (gg) sub.push('Objetivo: ' + gg.name); }
+  if (t.fromSavings) sub.push('con ahorros');
   if (t.bsPart) sub.push(t.bsPart >= t.amount ? 'recibido en Bs' : money(t.bsPart) + ' en Bs');
   if (t.usd) sub.push('≈ ' + money(t.usd)); else if (t.rate) sub.push('tasa ' + nfRate.format(t.rate));
   return `<button class="row${cur === 'VES' ? ' bs' : ''}" data-act="editTx" data-id="${t.id}">
@@ -721,12 +725,53 @@ function budItem(b) {
     ${budBar(b, st)}<div class="s"><span>${leftTxt}</span><span>${when}</span></div></button>`;
 }
 
+/* Plan del mes */
+const planLines = mk => state.plan.months[mk] || (mk >= today().slice(0, 7) ? state.plan.base : []);
+function planStats(mk) {
+  const lines = planLines(mk), income = lines.reduce((s, l) => s + (+l.amount || 0), 0);
+  const fx = new Set(state.categories.filter(c => c.fx).map(c => c.id));
+  let spent = 0, savings = 0, saved = 0, noUsd = 0; const tx = [], byCat = {};
+  for (const t of state.tx) {
+    if (t.type !== 'expense' || t.date.slice(0, 7) !== mk || fx.has(t.categoryId)) continue;
+    const v = txUsd(t);
+    if (!v) { if (!isUSD(t.accountId)) noUsd++; continue; }
+    if (t.fromSavings) { savings += v; continue; }
+    spent += v; tx.push(t);
+    const top = catTop(cat(t.categoryId)); const k = top?.id || 'none'; byCat[k] = (byCat[k] || 0) + v;
+  }
+  for (const g of state.goals) for (const c of g.contribs || []) {
+    if (c.date.slice(0, 7) !== mk || c.amount <= 0) continue;
+    const lt = c.txId && state.tx.find(x => x.id === c.txId);
+    if (lt && lt.type === 'expense') continue;
+    saved += c.amount;
+  }
+  return { lines, income, spent, savings, saved, noUsd, tx, byCat, left: income - spent - saved };
+}
+function planSummary(mk, compact) {
+  const p = planStats(mk), cur = mk === today().slice(0, 7);
+  const used = p.spent + p.saved, pct = p.income ? Math.min(100, p.spent / p.income * 100) : 0, spct = p.income ? Math.max(0, Math.min(100 - pct, p.saved / p.income * 100)) : 0;
+  const t = new Date(), dleft = new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate() - t.getDate() + 1;
+  const lv = p.left < 0 ? 'over' : p.income && used / p.income > 0.9 ? 'risk' : 'ok';
+  let msg = p.left < 0 ? `<span class="lv-over">Te pasaste por ${money(-p.left)}</span>` : cur && dleft > 1 ? `Unos ${money(p.left / dleft)} por día hasta fin de mes` : 'Disponible';
+  return `<div class="trend-top"><b class="${p.left < 0 ? 'lv-over' : ''}">${money(p.left)}</b><span class="hint" style="margin:0">por usar de ${money(p.income)}</span></div>
+    <div class="bbar ${lv}" style="height:12px;margin-top:10px"><i class="cur" style="width:${pct.toFixed(1)}%"></i><i style="left:${pct.toFixed(1)}%;width:${spct.toFixed(1)}%;background:var(--primary);opacity:.55"></i></div>
+    <p class="w-text" style="margin:8px 0 10px">${msg}</p>
+    <div class="stats3"><div><span>Gastado</span><b>${money(p.spent)}</b></div><div><span>Ahorrado</span><b>${money(p.saved)}</b></div><div><span>Con ahorros</span><b>${money(p.savings)}</b></div></div>
+    ${!compact && p.noUsd ? `<p class="hint">${p.noUsd === 1 ? '1 gasto en Bs no tiene' : p.noUsd + ' gastos en Bs no tienen'} su equivalente en $, así que no cuenta${p.noUsd === 1 ? '' : 'n'} aquí.</p>` : ''}`;
+}
+
 const W = {
   saldo: ({ b, st, d }) => {
     const total = state.accounts.filter(a => !a.archived && a.currency === 'USD').reduce((s, a) => s + b[a.id], 0);
     const m = MONTHS[d.getMonth()];
     return `<div class="hero"><p class="lbl">Saldo en dólares</p><p class="big">${bigMoney(total)}</p>
       <div class="hero-row"><div><span>Ingresos de ${m}</span><b>${money(st.inc)}</b></div><div><span>Gastos de ${m}</span><b>${money(st.exp)}</b></div></div></div>`;
+  },
+  plan: ({ d }) => {
+    const mk = today().slice(0, 7), lines = planLines(mk);
+    const title = 'Plan de ' + MONTHS[d.getMonth()];
+    if (!lines.length) return card(title, '', `<p class="w-text">Anota lo que entra este mes y ve cuánto llevas gastado de eso, sin contar lo que pagues con ahorros.</p><button class="btn sm" data-act="planIncome" data-v="${mk}">Anotar ingresos del mes</button>`);
+    return card(title, wlink('goSub', 'Ver detalle', 'plan'), planSummary(mk, true));
   },
   pendientes: () => {
     const limit = addDays(today(), 3);
@@ -953,11 +998,13 @@ function vMore() {
   if (ui.sub === 'tags') return vTags();
   if (ui.sub === 'goals') return vGoals();
   if (ui.sub === 'debts') return vDebts();
+  if (ui.sub === 'plan') return vPlan();
   const lb = state.settings.lastBackup;
   const navRow = (v, icon, t, s) => `<button class="row" data-act="sub" data-v="${v}"><span class="ico">${icon}</span><span class="main"><span class="t">${t}</span><span class="s">${s}</span></span><span class="chev">›</span></button>`;
   return `<h1>Más</h1>
     <div class="list">
       ${navRow('accounts', '🏦', 'Cuentas', `${state.accounts.filter(a => !a.archived).length} activas`)}
+      ${navRow('plan', '🗓️', 'Plan del mes', planLines(today().slice(0, 7)).length ? `${money(planStats(today().slice(0, 7)).left)} por usar` : 'Anota tus ingresos del mes')}
       ${navRow('debts', '💳', 'Deudas', `${activeDebts().length} activas, ${money(activeDebts().reduce((s, d) => s + debtLeft(d), 0))} por pagar`)}
       ${navRow('goals', '🎯', 'Objetivos de ahorro', `${state.goals.filter(g => !g.done).length} activos`)}
       ${navRow('budgets', '📊', 'Presupuestos', `${state.budgets.filter(b => !budgetStatus(b).finished).length} activos`)}
@@ -1078,6 +1125,21 @@ function vDebts() {
   return h + `<p class="note">Cada pago se registra como gasto en la cuenta que elijas, en la categoría de la deuda. Para Cashea conviene usar la categoría del artículo (por ejemplo Electrónica u Hogar).</p>`;
 }
 
+function vPlan() {
+  const mk = ui.planMonth, p = planStats(mk);
+  let h = `${backBtn()}<h1>Plan del mes</h1>
+    <div class="monthnav"><button data-act="planMonth" data-n="-1" aria-label="Mes anterior">‹</button><b>${monthLabel(mk)}</b><button data-act="planMonth" data-n="1" aria-label="Mes siguiente">›</button></div>`;
+  if (!p.lines.length) return h + `<div class="empty" style="margin-top:12px"><p>No has anotado los ingresos de ${monthLabel(mk).toLowerCase()}.</p><button class="btn" data-act="planIncome" data-v="${mk}">Anotar ingresos</button></div>`;
+  h += `<div class="w-card" style="margin-top:12px">${planSummary(mk, false)}</div>`;
+  h += `<h2 class="sec">Ingresos del mes<button data-act="planIncome" data-v="${mk}">Editar</button></h2><div class="list">${p.lines.map(l => `<div class="row"><span class="main"><span class="t">${esc(l.name || 'Ingreso')}</span></span><span class="amt inc">${money(l.amount)}</span></div>`).join('')}
+    <div class="row"><span class="main"><span class="t" style="font-weight:700">Total</span></span><span class="amt">${money(p.income)}</span></div></div>`;
+  const rows = Object.entries(p.byCat).sort((a, b) => b[1] - a[1]);
+  if (rows.length) h += `<h2 class="sec">En qué se fue</h2><div class="card">${rows.map(([id, v]) => { const c = cat(id); return `<div class="brk"><span class="ico c" style="${c ? icoBg(c) : ''}">${c?.icon || '•'}</span><span class="main"><span class="t">${esc(c?.name || 'Sin categoría')}</span><div class="bar"><i style="width:${(v / p.income * 100).toFixed(1)}%;background:${catColor(c)}"></i></div></span><span class="amt">${money(v)}</span></div>`; }).join('')}</div>`;
+  const sv = state.tx.filter(t => t.fromSavings && t.type === 'expense' && t.date.slice(0, 7) === mk);
+  if (sv.length) h += `<h2 class="sec">Pagado con ahorros</h2><div class="list">${sortTx(sv).map(txRow).join('')}</div>`;
+  return h + `<p class="note">Cuentan tus gastos en dólares y los gastos en Bs con su equivalente en $. No cuentan la venta de divisas (para no contar dos veces), las transferencias ni los gastos marcados como pagados con ahorros. Lo que aportas a tus objetivos aparece como ahorrado.</p>`;
+}
+
 function render() {
   const fn = { home: vHome, moves: vMoves, reports: vReports, more: vMore }[ui.tab];
   $('#view').innerHTML = fn();
@@ -1149,7 +1211,7 @@ function openTx(t, preset = {}) {
   } else {
     let accountId = (ui.tab === 'moves' && ui.filterAcc !== 'all' && acc(ui.filterAcc) && !acc(ui.filterAcc).archived) ? ui.filterAcc : null;
     if (!accountId) accountId = (state.accounts.find(a => !a.archived && a.currency === 'USD') || state.accounts.find(a => !a.archived))?.id || '';
-    draft = { type: 'expense', accountId, toAccountId: '', amount: '', categoryId: '', date: today(), note: '', rate: '', fxAccountId: '', fxAmount: '', tags: [], newTag: '', inBs: false, bsPart: '', bsAccountId: '', bsAmount: '', linkKind: '', linkDebt: '', linkGoal: '', linkCuota: '', ...preset };
+    draft = { type: 'expense', accountId, toAccountId: '', amount: '', categoryId: '', date: today(), note: '', rate: '', fxAccountId: '', fxAmount: '', tags: [], newTag: '', fromSavings: false, inBs: false, bsPart: '', bsAccountId: '', bsAmount: '', linkKind: '', linkDebt: '', linkGoal: '', linkCuota: '', ...preset };
   }
   draft.openGroup = cat(draft.categoryId)?.parentId || '';
   openSheet(renderTxSheet);
@@ -1178,6 +1240,7 @@ function renderTxSheet() {
     h += field('¿Cuántos $ fueron? (opcional)', `<input data-k="usdEq" inputmode="decimal" placeholder="Déjalo vacío si no importa" value="${esc(d.usdEq || '')}" autocomplete="off">`) +
       `<div id="usd-suggest">${usdSuggest(d)}</div><p class="hint">Solo se usa en tus presupuestos con categorías o etiquetas. No cambia tus reportes ni tu saldo.</p>`;
   } else if (cur === 'VES') h += field('Tasa de referencia (opcional)', `<input data-k="rate" inputmode="decimal" placeholder="Solo como nota" value="${esc(d.rate)}" autocomplete="off">`);
+  if (d.type === 'expense') h += `<label class="check"><input type="checkbox" data-k="fromSavings" ${d.fromSavings ? 'checked' : ''}>Pagado con ahorros de meses anteriores</label><p class="hint" style="margin-left:36px">No se descuenta de tu plan del mes. Sigue contando en reportes y presupuestos.</p>`;
   if (d.type === 'income' && cur === 'USD') {
     h += `<label class="check"><input type="checkbox" data-act="toggleInBs" ${d.inBs ? 'checked' : ''}>Se recibió el equivalente en Bs</label>`;
     if (d.inBs) {
@@ -1216,6 +1279,7 @@ function saveTx() {
   const old = d.id ? state.tx.find(t => t.id === d.id) : null;
   const rec = { id: d.id || uid(), type: d.type, accountId: a.id, amount, date: d.date || today(), note: (d.note || '').trim(), created: old?.created || Date.now() };
   if (d.type === 'transfer') rec.toAccountId = d.toAccountId; else rec.categoryId = d.categoryId;
+  if (d.type === 'expense' && d.fromSavings) rec.fromSavings = true;
   if (d.type !== 'transfer') {
     const pending = cleanTag(d.newTag); if (pending && !d.tags.includes(pending)) d.tags.push(pending);
     if (d.tags.length) { rec.tags = [...d.tags]; d.tags.forEach(g => { if (!state.tags.includes(g)) state.tags.push(g); }); }
@@ -1873,6 +1937,47 @@ function openSpendFilter() {
   });
 }
 
+/* Ingresos del plan */
+function readPlanLines() {
+  const out = [];
+  for (let i = 0; i < draft.n; i++) { if (draft['rm' + i]) continue; out.push({ name: (draft['ln' + i] || '').trim(), amount: draft['la' + i] ?? '' }); }
+  return out;
+}
+function setPlanDraft(lines) {
+  Object.keys(draft).forEach(k => { if (/^(ln|la|rm)\d+$/.test(k)) delete draft[k]; });
+  draft.n = lines.length; lines.forEach((l, i) => { draft['ln' + i] = l.name; draft['la' + i] = l.amount === '' ? '' : fmtIn(l.amount); });
+}
+function openPlanIncome(mk) {
+  const has = !!state.plan.months[mk], lines = planLines(mk).length ? planLines(mk) : [{ name: '', amount: '' }];
+  draft = { _kind: 'plan', mk, applyNext: !has || mk >= today().slice(0, 7) };
+  setPlanDraft(lines.map(l => ({ ...l })));
+  openSheet(() => {
+    const d = draft;
+    const reg = state.tx.filter(t => t.type === 'income' && isUSD(t.accountId) && t.date.slice(0, 7) === d.mk).reduce((s, t) => s + t.amount, 0);
+    let h = sheetHead('Ingresos de ' + monthLabel(d.mk).toLowerCase(), 'savePlan');
+    h += `<p class="hint" style="margin-top:0">Anota lo que entra en el mes, por ejemplo sueldo de cada uno, lo de Binance y lo que llega en Bs (en $).</p>`;
+    for (let i = 0; i < d.n; i++) {
+      if (d['rm' + i]) continue;
+      h += `<div class="tagrow" style="margin-top:10px"><input data-k="ln${i}" value="${esc(d['ln' + i] || '')}" placeholder="Ej. Sueldo de él" autocomplete="off"><input data-k="la${i}" value="${esc(d['la' + i] || '')}" placeholder="$ 0,00" inputmode="decimal" style="flex:0 0 32%" autocomplete="off" aria-label="Monto"><button type="button" class="btn sm ghost" data-act="planRm" data-v="${i}" aria-label="Quitar">✕</button></div>`;
+    }
+    h += `<button class="btn ghost wide" data-act="planAdd">Agregar ingreso</button>`;
+    if (reg > 0) h += `<button class="chip" style="margin-top:10px" data-act="planUseReg" data-v="${reg}">Usar lo registrado en el mes: ${money(reg)}</button>`;
+    h += `<label class="check"><input type="checkbox" data-k="applyNext" ${d.applyNext ? 'checked' : ''}>Usar estos ingresos también en los próximos meses</label>`;
+    return h;
+  });
+}
+function savePlan() {
+  syncDraft(); const d = draft, lines = [];
+  for (const l of readPlanLines()) {
+    if (!l.name && (l.amount === '' || l.amount == null)) continue;
+    const a = parseAmt(l.amount); if (!(a >= 0)) return toast('Revisa los montos.');
+    lines.push({ name: l.name || 'Ingreso', amount: a });
+  }
+  if (!lines.length) { delete state.plan.months[d.mk]; } else state.plan.months[d.mk] = lines;
+  if (d.applyNext) state.plan.base = lines.map(l => ({ ...l }));
+  save(); closeSheet(); render(); toast('Ingresos guardados');
+}
+
 /* Personalizar inicio */
 function openCustomize() {
   draft = {};
@@ -1991,6 +2096,12 @@ const actions = {
   toggle: el => { syncDraft(); const arr = draft[el.dataset.k]; const v = el.dataset.v; const i = arr.indexOf(v); if (i >= 0) arr.splice(i, 1); else arr.push(v); refreshSheet(); },
   addTag: () => { syncDraft(); const g = cleanTag(draft.newTag); if (!g) return toast('Escribe el nombre de la etiqueta.'); if (!draft.tags.includes(g)) draft.tags.push(g); draft.newTag = ''; refreshSheet(); },
   customize: () => openCustomize(),
+  savePlan,
+  planIncome: el => openPlanIncome(el.dataset.v),
+  planMonth: el => { ui.planMonth = shiftMonth(ui.planMonth, +el.dataset.n); render(); },
+  planAdd: () => { syncDraft(); const l = readPlanLines(); l.push({ name: '', amount: '' }); setPlanDraft(l.map(x => ({ name: x.name, amount: x.amount === '' ? '' : parseAmt(x.amount) }))); refreshSheet(); },
+  planRm: el => { syncDraft(); draft['rm' + el.dataset.v] = true; refreshSheet(); },
+  planUseReg: el => { syncDraft(); setPlanDraft([{ name: 'Ingresos registrados', amount: +el.dataset.v }]); refreshSheet(); },
   toggleInBs: () => { syncDraft(); draft.inBs = !draft.inBs; refreshSheet(); },
   seg: el => {
     const svg = el.closest('svg'), wasOn = el.classList.contains('on');
