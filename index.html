@@ -12,6 +12,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icon-180.png">
 <title>Bolsillo</title>
+<meta name="claude:search" content="Bolsillo es una app personal de finanzas para el celular, en dólares con una bitácora aparte en bolívares. Registra gastos, ingresos y transferencias, con presupuestos, deudas en cuotas, objetivos de ahorro, recurrentes y reportes con gráficos redondos. Estilo app móvil verde oscuro con modo claro y oscuro, similar a Wallet o Mobills.">
 <style>
 :root{
   --bg:#EDF0EB; --surface:#FFFFFF; --surface-2:#F3F5F1; --ink:#1C2621; --muted:#66736B; --line:#DDE3DC;
@@ -540,7 +541,7 @@ function balances() {
   for (const t of state.tx) {
     if (!(t.accountId in b)) continue;
     if (t.type === 'expense') b[t.accountId] -= t.amount;
-    else if (t.type === 'income') b[t.accountId] += t.amount;
+    else if (t.type === 'income') b[t.accountId] += t.amount - (t.bsPart || 0);
     else if (t.type === 'adjust') b[t.accountId] += t.amount;
     else if (t.type === 'transfer') { b[t.accountId] -= t.amount; if (t.toAccountId in b) b[t.toAccountId] += t.amount; }
   }
@@ -585,6 +586,7 @@ function txRow(t) {
   if (t.tags?.length) sub.push(t.tags.map(g => '#' + g).join(' '));
   if (t.debtId) { const dd = state.debts.find(x => x.id === t.debtId); if (dd) sub.push('Deuda: ' + dd.name); }
   if (t.goalId) { const gg = state.goals.find(x => x.id === t.goalId); if (gg) sub.push('Objetivo: ' + gg.name); }
+  if (t.bsPart) sub.push(t.bsPart >= t.amount ? 'recibido en Bs' : money(t.bsPart) + ' en Bs');
   if (t.usd) sub.push('≈ ' + money(t.usd)); else if (t.rate) sub.push('tasa ' + nfRate.format(t.rate));
   return `<button class="row${cur === 'VES' ? ' bs' : ''}" data-act="editTx" data-id="${t.id}">
 <span class="ico${ist ? ' c' : ''}" style="${ist}">${icon}</span>
@@ -655,7 +657,7 @@ function balanceSeries(range) {
   for (const t of state.tx) {
     let v = 0;
     if (t.type === 'transfer') { if (ids.has(t.accountId)) v -= t.amount; if (ids.has(t.toAccountId)) v += t.amount; }
-    else if (ids.has(t.accountId)) v = t.type === 'expense' ? -t.amount : t.amount;
+    else if (ids.has(t.accountId)) v = t.type === 'expense' ? -t.amount : t.amount - (t.bsPart || 0);
     if (v) delta[t.date] = (delta[t.date] || 0) + v;
   }
   const dates = Object.keys(delta);
@@ -1143,10 +1145,11 @@ function openTx(t, preset = {}) {
       linkKind: t.debtPayId ? 'debt' : t.goalContribId ? 'goal' : '', linkDebt: t.debtId || '', linkGoal: t.goalId || '',
       linkCuota: (t.debtPayId && state.debts.find(x => x.id === t.debtId)?.payments.find(p => p.id === t.debtPayId)?.cuotaId) || '' };
     if (t.linkId) { const l = state.tx.find(x => x.id === t.linkId); if (l) { draft.fxAccountId = l.accountId; draft.fxAmount = fmtIn(l.amount); } }
+    Object.assign(draft, { inBs: !!t.bsPart, bsPart: t.bsPart && t.bsPart < t.amount ? fmtIn(t.bsPart) : '', bsAccountId: t.type === 'income' ? draft.fxAccountId : '', bsAmount: t.type === 'income' ? draft.fxAmount : '' });
   } else {
     let accountId = (ui.tab === 'moves' && ui.filterAcc !== 'all' && acc(ui.filterAcc) && !acc(ui.filterAcc).archived) ? ui.filterAcc : null;
     if (!accountId) accountId = (state.accounts.find(a => !a.archived && a.currency === 'USD') || state.accounts.find(a => !a.archived))?.id || '';
-    draft = { type: 'expense', accountId, toAccountId: '', amount: '', categoryId: '', date: today(), note: '', rate: '', fxAccountId: '', fxAmount: '', tags: [], newTag: '', linkKind: '', linkDebt: '', linkGoal: '', linkCuota: '', ...preset };
+    draft = { type: 'expense', accountId, toAccountId: '', amount: '', categoryId: '', date: today(), note: '', rate: '', fxAccountId: '', fxAmount: '', tags: [], newTag: '', inBs: false, bsPart: '', bsAccountId: '', bsAmount: '', linkKind: '', linkDebt: '', linkGoal: '', linkCuota: '', ...preset };
   }
   draft.openGroup = cat(draft.categoryId)?.parentId || '';
   openSheet(renderTxSheet);
@@ -1175,6 +1178,16 @@ function renderTxSheet() {
     h += field('¿Cuántos $ fueron? (opcional)', `<input data-k="usdEq" inputmode="decimal" placeholder="Déjalo vacío si no importa" value="${esc(d.usdEq || '')}" autocomplete="off">`) +
       `<div id="usd-suggest">${usdSuggest(d)}</div><p class="hint">Solo se usa en tus presupuestos con categorías o etiquetas. No cambia tus reportes ni tu saldo.</p>`;
   } else if (cur === 'VES') h += field('Tasa de referencia (opcional)', `<input data-k="rate" inputmode="decimal" placeholder="Solo como nota" value="${esc(d.rate)}" autocomplete="off">`);
+  if (d.type === 'income' && cur === 'USD') {
+    h += `<label class="check"><input type="checkbox" data-act="toggleInBs" ${d.inBs ? 'checked' : ''}>Se recibió el equivalente en Bs</label>`;
+    if (d.inBs) {
+      const ves = state.accounts.filter(x => (!x.archived || x.id === d.bsAccountId) && x.currency === 'VES');
+      h += `<div class="fxbox">` + field('¿Cuántos $ de este ingreso llegaron en Bs?', `<input data-k="bsPart" inputmode="decimal" placeholder="Todo el monto" value="${esc(d.bsPart)}" autocomplete="off">`) +
+        `<p class="hint">Si llegó todo en Bs, déjalo vacío.</p><p class="flabel">¿Anotar los Bs en tu bitácora?</p><div class="chips wrap">${chip('bsAccountId', '', 'No anotar', !d.bsAccountId)}${ves.map(x => chip('bsAccountId', x.id, `${x.icon} ${esc(x.name)}`, d.bsAccountId === x.id)).join('')}</div>` +
+        (d.bsAccountId ? field('Bolívares recibidos', `<input data-k="bsAmount" inputmode="decimal" placeholder="0,00" value="${esc(d.bsAmount)}" autocomplete="off">`) : '') +
+        `<p class="hint">El monto completo cuenta en tus ingresos del mes y del año, pero solo la parte en dólares suma a tu saldo en dólares.</p></div>`;
+    }
+  }
   if (d.type === 'expense' || d.type === 'transfer') h += linkSection(d);
   h += field('Fecha', `<input type="date" data-k="date" value="${esc(d.date)}">`);
   h += field('Nota', `<input data-k="note" placeholder="Opcional" value="${esc(d.note)}" autocomplete="off">`);
@@ -1210,12 +1223,21 @@ function saveTx() {
   const rate = parseAmt(d.rate, 4); if (a.currency === 'VES' && rate > 0) rec.rate = rate;
   const usdEq = parseAmt(d.usdEq);
   if (a.currency === 'VES' && d.type === 'expense' && usdEq > 0) { rec.usd = usdEq; rec.rate = Math.round(amount / usdEq * 10000) / 10000; }
+  if (d.type === 'income' && a.currency === 'USD' && d.inBs) {
+    const bp = d.bsPart === '' || d.bsPart == null ? amount : parseAmt(d.bsPart);
+    if (!(bp > 0) || bp > amount) return toast('La parte recibida en Bs debe ser mayor que cero y no superar el total.');
+    rec.bsPart = bp;
+  }
   // Venta de divisas: anota opcionalmente los Bs recibidos en la bitácora
   const fxAmt = parseAmt(d.fxAmount); const c = cat(d.categoryId);
   const oldLink = old?.linkId;
   if (d.type === 'expense' && c?.fx && a.currency === 'USD' && acc(d.fxAccountId) && fxAmt > 0) {
     const lid = oldLink || uid(); rec.linkId = lid;
     const link = { id: lid, type: 'income', accountId: d.fxAccountId, amount: fxAmt, date: rec.date, note: rec.note, fx: true, parentId: rec.id, rate: Math.round(fxAmt / amount * 10000) / 10000, created: rec.created };
+    const i = state.tx.findIndex(t => t.id === lid); if (i >= 0) state.tx[i] = link; else state.tx.push(link);
+  } else if (rec.bsPart && acc(d.bsAccountId) && parseAmt(d.bsAmount) > 0) {
+    const bsAmt = parseAmt(d.bsAmount), lid = oldLink || uid(); rec.linkId = lid;
+    const link = { id: lid, type: 'income', accountId: d.bsAccountId, amount: bsAmt, categoryId: rec.categoryId, date: rec.date, note: rec.note, parentId: rec.id, rate: Math.round(bsAmt / rec.bsPart * 10000) / 10000, created: rec.created };
     const i = state.tx.findIndex(t => t.id === lid); if (i >= 0) state.tx[i] = link; else state.tx.push(link);
   } else if (oldLink) state.tx = state.tx.filter(t => t.id !== oldLink);
   // Añadir a deuda u objetivo, o mantener el vínculo que ya tenía
@@ -1969,6 +1991,7 @@ const actions = {
   toggle: el => { syncDraft(); const arr = draft[el.dataset.k]; const v = el.dataset.v; const i = arr.indexOf(v); if (i >= 0) arr.splice(i, 1); else arr.push(v); refreshSheet(); },
   addTag: () => { syncDraft(); const g = cleanTag(draft.newTag); if (!g) return toast('Escribe el nombre de la etiqueta.'); if (!draft.tags.includes(g)) draft.tags.push(g); draft.newTag = ''; refreshSheet(); },
   customize: () => openCustomize(),
+  toggleInBs: () => { syncDraft(); draft.inBs = !draft.inBs; refreshSheet(); },
   seg: el => {
     const svg = el.closest('svg'), wasOn = el.classList.contains('on');
     resetDonut(svg);
